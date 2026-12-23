@@ -462,7 +462,7 @@ with tab_compare:
 
     nb_df = pl.DataFrame([
         {"Rank": i + 1, "Model": _name, **_vals}
-        for i, (_name, _vals) in enumerate(_computed.items())
+        for i, (_name, _vals) in enumerate(sorted(_computed.items(), key=lambda kv: kv[1]["RMSE"]))
     ])
 
     color_map = {
