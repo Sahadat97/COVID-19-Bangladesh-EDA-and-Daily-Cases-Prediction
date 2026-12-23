@@ -1,7 +1,8 @@
 import warnings
 from pathlib import Path
+from datetime import date as _date
 import streamlit as st
-import pandas as pd
+import polars as pl
 import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
@@ -70,27 +71,29 @@ st.set_page_config(
 # ── Data ─────────────────────────────────────────────────────────────────────
 
 _BASE = "https://raw.githubusercontent.com/Sahadat97/COVID-19-Bangladesh-EDA-and-Daily-Cases-Prediction/main/"
-DATA_URL       = _BASE + "covid19_bangladesh_cleaned.csv"
-PRED_URL       = _BASE + "predictions.csv"
+DATA_URL        = _BASE + "covid19_bangladesh_cleaned.csv"
+PRED_URL        = _BASE + "predictions.csv"
 RAW_SAMPLE_PATH = Path(__file__).parent / "raw_sample.csv"
 
 @st.cache_data(show_spinner="Loading data…")
-def load_data():
-    df = pd.read_csv(DATA_URL)
-    df = df.rename(columns={"final_date": "date"})
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").reset_index(drop=True)
+def load_data() -> pl.DataFrame:
+    df = pl.read_csv(DATA_URL)
+    df = df.rename({"final_date": "date"})
+    df = df.with_columns(pl.col("date").str.to_date())
+    df = df.sort("date")
     return df
 
 @st.cache_data(show_spinner="Loading predictions…")
-def load_predictions():
-    pred = pd.read_csv(PRED_URL)
-    pred["date"] = pd.to_datetime(pred["date"])
+def load_predictions() -> pl.DataFrame:
+    pred = pl.read_csv(PRED_URL)
+    pred = pred.with_columns(pl.col("date").str.to_date())
     return pred
 
 @st.cache_data(show_spinner="Fetching Wikipedia data…", ttl=3600)
 def load_raw_data():
-    """Scrape Wikipedia via REST v1 HTML endpoint; fall back to raw_sample.csv."""
+    """Scrape Wikipedia via REST v1 HTML endpoint; fall back to raw_sample.csv.
+    Returns a pandas DataFrame (needed for pd.read_html and .style.apply)."""
+    import pandas as _pd
     import requests as _req
     from io import StringIO as _SIO
     from bs4 import BeautifulSoup as _BS
@@ -107,8 +110,7 @@ def load_raw_data():
         resp = _req.get(WIKI_URL, headers=HEADERS, timeout=20)
         resp.raise_for_status()
 
-        # Locate the table directly under the "Table: Daily updates" section heading
-        soup = _BS(resp.text, "lxml")
+        soup    = _BS(resp.text, "lxml")
         heading = soup.find("h3", id="Table:_Daily_updates")
         if heading is None:
             raise ValueError("Section heading 'Table: Daily updates' not found on Wikipedia page")
@@ -116,20 +118,16 @@ def load_raw_data():
         if table_tag is None:
             raise ValueError("No table found after 'Table: Daily updates' heading")
 
-        # Parse with multi-row header support, then flatten the MultiIndex columns
-        t = pd.read_html(_SIO(str(table_tag)), header=[0, 1])[0]
+        t = _pd.read_html(_SIO(str(table_tag)), header=[0, 1])[0]
         t.columns = [
             b if not str(b).startswith("Unnamed") else a
             for a, b in t.columns
         ]
-
         return t.head(30), "live"
 
     except Exception as _err:
-        raw = pd.read_csv(RAW_SAMPLE_PATH)
+        raw = _pd.read_csv(RAW_SAMPLE_PATH)
         return raw, f"cached:{_err}"
-
-
 
 
 # ── Layout ────────────────────────────────────────────────────────────────────
@@ -145,11 +143,22 @@ st.markdown(
 df   = load_data()
 pred = load_predictions()
 
+# Derived columns (polars — immutable, so we extend df once here)
+df = df.with_columns([
+    pl.col("new_cases").cast(pl.Float64).rolling_mean(window_size=7).alias("rolling_7"),
+    pl.col("new_deaths").cast(pl.Float64).rolling_mean(window_size=7).alias("rolling_7_deaths"),
+    (
+        pl.when(pl.col("total_cases") == 0)
+        .then(None)
+        .otherwise(pl.col("total_deaths").cast(pl.Float64) / pl.col("total_cases").cast(pl.Float64) * 100)
+    ).alias("cfr"),
+])
+
 tab_pipeline, tab_eda, tab_forecast, tab_compare = st.tabs(
     ["🔬 Data Pipeline", "📊 Exploratory Analysis", "🔮 Forecast", "📈 Model Comparison"]
 )
 
-# ── Tab 2 · Data Pipeline ─────────────────────────────────────────────────────
+# ── Tab 1 · Data Pipeline ─────────────────────────────────────────────────────
 with tab_pipeline:
     st.subheader("🔬 Data Pipeline — Before & After Scraping")
     st.markdown(
@@ -174,17 +183,17 @@ with tab_pipeline:
 
     # ── Column mapping ─────────────────────────────────────────────────────────
     st.markdown("#### Column Mapping (Raw → Cleaned)")
-    col_map = pd.DataFrame([
-        {"Raw (Wikipedia)"  : "Date",                             "Cleaned (CSV)"                  : "final_date",                       "Transformation"                        : "Footnotes stripped → pd.to_datetime"},
-        {"Raw (Wikipedia)"  : "Total tested",                     "Cleaned (CSV)"                  : "total_tested",                     "Transformation"                        : "str.extract(r'^(\\d+)') → int"},
-        {"Raw (Wikipedia)"  : "Newly tested",                     "Cleaned (CSV)"                  : "newly_tested",                     "Transformation"                        : "str.extract → NaN filled via cumulative diff (first 8 rows)"},
-        {"Raw (Wikipedia)"  : "Total cases",                      "Cleaned (CSV)"                  : "total_cases",                      "Transformation"                        : "pd.to_numeric, footnotes dropped"},
-        {"Raw (Wikipedia)"  : "New cases",                        "Cleaned (CSV)"                  : "new_cases",                        "Transformation"                        : "NaN filled via diff of total_cases (first 8 rows) → int"},
-        {"Raw (Wikipedia)"  : "Total deaths",                     "Cleaned (CSV)"                  : "total_deaths",                     "Transformation"                        : "pd.to_numeric, footnotes dropped"},
-        {"Raw (Wikipedia)"  : "New deaths",                       "Cleaned (CSV)"                  : "new_deaths",                       "Transformation"                        : "NaN filled via diff of total_deaths → int"},
-        {"Raw (Wikipedia)"  : "Total recovered",                  "Cleaned (CSV)"                  : "total_recovered",                  "Transformation"                        : "pd.to_numeric, footnotes dropped"},
-        {"Raw (Wikipedia)"  : "Newly recovered",                  "Cleaned (CSV)"                  : "newly_recovered",                  "Transformation"                        : "NaN filled via diff of total_recovered → int"},
-        {"Raw (Wikipedia)"  : "Days since first confirmed cases", "Cleaned (CSV)"                  : "days_since_first_confirmed_cases", "Transformation"                        : "pd.to_numeric → int"},
+    col_map = pl.DataFrame([
+        {"Raw (Wikipedia)": "Date",                             "Cleaned (CSV)": "final_date",                       "Transformation": "Footnotes stripped → str.to_date()"},
+        {"Raw (Wikipedia)": "Total tested",                     "Cleaned (CSV)": "total_tested",                     "Transformation": "str.extract(r'^(\\d+)') → int"},
+        {"Raw (Wikipedia)": "Newly tested",                     "Cleaned (CSV)": "newly_tested",                     "Transformation": "str.extract → NaN filled via cumulative diff (first 8 rows)"},
+        {"Raw (Wikipedia)": "Total cases",                      "Cleaned (CSV)": "total_cases",                      "Transformation": "cast(Int64), footnotes dropped"},
+        {"Raw (Wikipedia)": "New cases",                        "Cleaned (CSV)": "new_cases",                        "Transformation": "NaN filled via diff of total_cases (first 8 rows) → int"},
+        {"Raw (Wikipedia)": "Total deaths",                     "Cleaned (CSV)": "total_deaths",                     "Transformation": "cast(Int64), footnotes dropped"},
+        {"Raw (Wikipedia)": "New deaths",                       "Cleaned (CSV)": "new_deaths",                       "Transformation": "NaN filled via diff of total_deaths → int"},
+        {"Raw (Wikipedia)": "Total recovered",                  "Cleaned (CSV)": "total_recovered",                  "Transformation": "cast(Int64), footnotes dropped"},
+        {"Raw (Wikipedia)": "Newly recovered",                  "Cleaned (CSV)": "newly_recovered",                  "Transformation": "NaN filled via diff of total_recovered → int"},
+        {"Raw (Wikipedia)": "Days since first confirmed cases", "Cleaned (CSV)": "days_since_first_confirmed_cases", "Transformation": "cast(Int64)"},
     ])
     st.dataframe(col_map, use_container_width=True, hide_index=True)
 
@@ -198,8 +207,10 @@ with tab_pipeline:
         st.markdown("**🔴 Before — Raw Wikipedia data**")
         st.caption("String values, footnotes, '—' for missing, mixed formats")
 
+        import pandas as _pd_style
+
         def highlight_raw(df_s):
-            styles = pd.DataFrame("", index=df_s.index, columns=df_s.columns)
+            styles = _pd_style.DataFrame("", index=df_s.index, columns=df_s.columns)
             for col in df_s.columns:
                 for idx in df_s.index:
                     val = str(df_s.at[idx, col])
@@ -220,16 +231,17 @@ with tab_pipeline:
         st.markdown("**🟢 After — Cleaned dataset**")
         st.caption("Typed columns, parsed dates, nulls filled, footnotes removed")
 
-        # Same column order as raw Wikipedia table
-        clean_preview = df[[
-            "date", "total_tested", "newly_tested",
-            "total_cases", "new_cases",
-            "total_deaths", "new_deaths",
-            "total_recovered", "newly_recovered",
-            "days_since_first_confirmed_cases",
-        ]].head(30).copy()
-        clean_preview["date"] = clean_preview["date"].dt.strftime("%Y-%m-%d")
-
+        clean_preview = (
+            df.select([
+                "date", "total_tested", "newly_tested",
+                "total_cases", "new_cases",
+                "total_deaths", "new_deaths",
+                "total_recovered", "newly_recovered",
+                "days_since_first_confirmed_cases",
+            ])
+            .head(30)
+            .with_columns(pl.col("date").dt.strftime("%Y-%m-%d"))
+        )
         st.dataframe(clean_preview, use_container_width=True, height=460)
 
     st.divider()
@@ -247,23 +259,25 @@ with tab_pipeline:
     m3.metric("Columns with footnotes",    f"{footnote_cols}")
     m4.metric("Columns renamed",           "9")
 
-# ── Tab 1 · EDA ───────────────────────────────────────────────────────────────
+# ── Tab 2 · EDA ───────────────────────────────────────────────────────────────
 with tab_eda:
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Total Cases",     f"{df['total_cases'].iloc[-1]:,}")
-    col2.metric("Total Deaths",    f"{df['total_deaths'].iloc[-1]:,}")
-    col3.metric("Total Recovered", f"{df['total_recovered'].iloc[-1]:,}")
+    col1.metric("Total Cases",     f"{df['total_cases'][-1]:,}")
+    col2.metric("Total Deaths",    f"{df['total_deaths'][-1]:,}")
+    col3.metric("Total Recovered", f"{df['total_recovered'][-1]:,}")
     col4.metric("Days of Data",    str(len(df)))
 
     st.divider()
 
+    dates = df["date"].to_list()
+
     # Cumulative curves
     fig1 = go.Figure()
-    fig1.add_trace(go.Scatter(x=df["date"], y=df["total_cases"],
+    fig1.add_trace(go.Scatter(x=dates, y=df["total_cases"].to_list(),
                               name="Total Cases", line=dict(color="#EF553B")))
-    fig1.add_trace(go.Scatter(x=df["date"], y=df["total_recovered"],
+    fig1.add_trace(go.Scatter(x=dates, y=df["total_recovered"].to_list(),
                               name="Total Recovered", line=dict(color="#00CC96")))
-    fig1.add_trace(go.Scatter(x=df["date"], y=df["total_deaths"],
+    fig1.add_trace(go.Scatter(x=dates, y=df["total_deaths"].to_list(),
                               name="Total Deaths", line=dict(color="#636EFA")))
     fig1.update_layout(
         title="Cumulative COVID-19 Statistics — Bangladesh",
@@ -273,11 +287,10 @@ with tab_eda:
     st.plotly_chart(fig1, use_container_width=True)
 
     # Daily new cases + 7-day rolling average
-    df["rolling_7"] = df["new_cases"].rolling(7).mean()
     fig2 = go.Figure()
-    fig2.add_trace(go.Bar(x=df["date"], y=df["new_cases"],
+    fig2.add_trace(go.Bar(x=dates, y=df["new_cases"].to_list(),
                           name="Daily New Cases", marker_color="rgba(239,85,59,0.4)"))
-    fig2.add_trace(go.Scatter(x=df["date"], y=df["rolling_7"],
+    fig2.add_trace(go.Scatter(x=dates, y=df["rolling_7"].to_list(),
                               name="7-day Rolling Avg",
                               line=dict(color="#EF553B", width=2)))
     fig2.update_layout(
@@ -288,18 +301,20 @@ with tab_eda:
     st.plotly_chart(fig2, use_container_width=True)
 
     # Case fatality rate
-    df["cfr"] = df["total_deaths"] / df["total_cases"].replace(0, np.nan) * 100
-    fig3 = px.line(df, x="date", y="cfr",
-                   title="Case Fatality Rate (%) Over Time",
-                   labels={"cfr": "CFR (%)", "date": "Date"},
-                   color_discrete_sequence=["#636EFA"])
+    fig3 = go.Figure()
+    fig3.add_trace(go.Scatter(x=dates, y=df["cfr"].to_list(),
+                              name="CFR (%)", line=dict(color="#636EFA")))
+    fig3.update_layout(
+        title="Case Fatality Rate (%) Over Time",
+        xaxis_title="Date", yaxis_title="CFR (%)",
+    )
     st.plotly_chart(fig3, use_container_width=True)
 
     # New deaths
     fig4 = go.Figure()
-    fig4.add_trace(go.Bar(x=df["date"], y=df["new_deaths"],
+    fig4.add_trace(go.Bar(x=dates, y=df["new_deaths"].to_list(),
                           name="Daily New Deaths", marker_color="rgba(99,110,250,0.5)"))
-    fig4.add_trace(go.Scatter(x=df["date"], y=df["new_deaths"].rolling(7).mean(),
+    fig4.add_trace(go.Scatter(x=dates, y=df["rolling_7_deaths"].to_list(),
                               name="7-day Rolling Avg",
                               line=dict(color="#636EFA", width=2)))
     fig4.update_layout(title="Daily New Deaths", xaxis_title="Date",
@@ -307,17 +322,17 @@ with tab_eda:
     st.plotly_chart(fig4, use_container_width=True)
 
 
-# ── Tab 2 · Forecast ──────────────────────────────────────────────────────────
+# ── Tab 3 · Forecast ──────────────────────────────────────────────────────────
 with tab_forecast:
     st.subheader("Interactive Time-Series Forecasting")
 
-    FC_TEST_START = pd.Timestamp("2021-01-01")
-    FC_TEST_END   = pd.Timestamp("2021-02-12")
+    FC_TEST_START = _date(2021, 1, 1)
+    FC_TEST_END   = _date(2021, 2, 12)
 
-    # Compute RMSE / MAE from the real notebook predictions file
     def _metrics(col):
-        r = float(np.sqrt(np.mean((pred[col] - pred["actual"]) ** 2)))
-        m = float(np.mean(np.abs(pred[col] - pred["actual"])))
+        diff = pred[col].cast(pl.Float64) - pred["actual"].cast(pl.Float64)
+        r = float((diff ** 2).mean() ** 0.5)
+        m = float(diff.abs().mean())
         return r, m
 
     _MODEL_META = {
@@ -356,49 +371,46 @@ with tab_forecast:
 
     with c2:
         if run_btn:
-            mask_train = df["date"] < FC_TEST_START
-            train_vals = df.loc[mask_train, "new_cases"].values.astype(float)
+            train_df  = df.filter(pl.col("date") < FC_TEST_START)
+            train_vals = train_df["new_cases"].cast(pl.Float64).to_numpy()
+            pred_dates = pred["date"].to_list()
             n_periods  = int((pred["date"].max() - pred["date"].min()).days) + 1
 
-            # ── Decide: live train or load from CSV ───────────────────────────
             if model_choice == "ARIMA" and _ARIMA_AVAILABLE:
                 with st.spinner("Training ARIMA…"):
                     fc_vals = run_arima(tuple(train_vals), n_periods)
                 label  = "ARIMA (live)"
                 source = "live"
             elif model_choice == "Prophet" and _PROPHET_AVAILABLE:
-                # Notebook trains Prophet on data < 2020-11-01 (different cutoff from ARIMA)
-                prophet_cutoff = pd.Timestamp("2020-11-01")
-                mask_prophet   = df["date"] < prophet_cutoff
-                p_dates = df.loc[mask_prophet, "date"].values
-                p_vals  = df.loc[mask_prophet, "new_cases"].values.astype(float)
+                prophet_cutoff = _date(2020, 11, 1)
+                prophet_df     = df.filter(pl.col("date") < prophet_cutoff)
+                p_dates = prophet_df["date"].to_list()
+                p_vals  = prophet_df["new_cases"].cast(pl.Float64).to_list()
                 records = tuple(zip(p_dates, p_vals))
                 with st.spinner("Training Prophet…"):
                     fc_vals = run_prophet(records)
                 label  = "Prophet (live)"
                 source = "live"
             else:
-                fc_vals = pred[meta["col"]].values
+                fc_vals = pred[meta["col"]].to_numpy()
                 label   = f"{model_choice} (notebook)"
                 source  = "notebook"
 
-            # ── Metrics ───────────────────────────────────────────────────────
-            actual = pred["actual"].values.astype(float)
+            actual = pred["actual"].cast(pl.Float64).to_numpy()
             rmse = float(np.sqrt(np.mean((fc_vals - actual) ** 2)))
             mae  = float(np.mean(np.abs(fc_vals - actual)))
 
-            # ── Plot ──────────────────────────────────────────────────────────
             fig = go.Figure()
             fig.add_trace(go.Scatter(
-                x=df.loc[mask_train, "date"], y=train_vals,
+                x=train_df["date"].to_list(), y=train_vals.tolist(),
                 name="Training data", line=dict(color="#aaa", width=1),
             ))
             fig.add_trace(go.Scatter(
-                x=pred["date"], y=pred["actual"],
+                x=pred_dates, y=pred["actual"].to_list(),
                 name="Actual (test window)", line=dict(color="#fff", width=2.5),
             ))
             fig.add_trace(go.Scatter(
-                x=pred["date"], y=fc_vals,
+                x=pred_dates, y=fc_vals.tolist(),
                 name=label,
                 line=dict(color=meta["color"], dash="dash", width=2),
             ))
@@ -418,21 +430,17 @@ with tab_forecast:
             col_r.metric("RMSE", f"{rmse:,.2f}")
             col_m.metric("MAE",  f"{mae:,.2f}")
             if source == "live":
-                st.caption(f"✅ Trained live in this session — not pre-computed.")
+                st.caption("✅ Trained live in this session — not pre-computed.")
         else:
             st.info("Select a model on the left and click **▶ Run Forecast**.")
 
 
-# ── Tab 3 · Model Comparison ──────────────────────────────────────────────────
+# ── Tab 4 · Model Comparison ──────────────────────────────────────────────────
 with tab_compare:
     st.subheader("Model Comparison — Test Window: Jan 1 – Feb 12, 2021")
     st.markdown(
         "Exact results from the notebook — all metrics loaded from `predictions.csv`."
     )
-
-    # ── Compute all metrics dynamically from predictions.csv ──────────────────
-    TEST_START = pd.Timestamp("2021-01-01")
-    TEST_END   = pd.Timestamp("2021-02-12")
 
     _model_cols = [
         ("LSTM",             "lstm_pred"),
@@ -442,8 +450,9 @@ with tab_compare:
     ]
     _computed = {}
     for _name, _col in _model_cols:
-        _rmse = float(np.sqrt(np.mean((pred[_col] - pred["actual"]) ** 2)))
-        _mae  = float(np.mean(np.abs(pred[_col] - pred["actual"])))
+        _diff  = pred[_col].cast(pl.Float64) - pred["actual"].cast(pl.Float64)
+        _rmse  = float((_diff ** 2).mean() ** 0.5)
+        _mae   = float(_diff.abs().mean())
         _computed[_name] = {"RMSE": _rmse, "MAE": _mae}
 
     ARIMA_BASELINE = _computed["ARIMA (baseline)"]["RMSE"]
@@ -451,10 +460,10 @@ with tab_compare:
         _imp = (ARIMA_BASELINE - _computed[_name]["RMSE"]) / ARIMA_BASELINE * 100
         _computed[_name]["RMSE_Improvement_%"] = round(max(_imp, 0.0), 1)
 
-    nb_df = pd.DataFrame([
+    nb_df = pl.DataFrame([
         {"Rank": i + 1, "Model": _name, **_vals}
         for i, (_name, _vals) in enumerate(_computed.items())
-    ]).set_index("Rank")
+    ])
 
     color_map = {
         "LSTM":             "#00CC96",
@@ -465,7 +474,7 @@ with tab_compare:
 
     # ── RMSE bar chart ─────────────────────────────────────────────────────────
     fig_bar = go.Figure()
-    for _, row in nb_df.iterrows():
+    for row in nb_df.to_dicts():
         fig_bar.add_trace(go.Bar(
             x=[row["Model"]], y=[row["RMSE"]],
             name=row["Model"],
@@ -484,7 +493,7 @@ with tab_compare:
 
     # ── MAE bar chart ──────────────────────────────────────────────────────────
     fig_mae = go.Figure()
-    for _, row in nb_df.iterrows():
+    for row in nb_df.to_dicts():
         fig_mae.add_trace(go.Bar(
             x=[row["Model"]], y=[row["MAE"]],
             name=row["Model"],
@@ -504,10 +513,10 @@ with tab_compare:
     # ── Improvement chart ──────────────────────────────────────────────────────
     _imp_max = nb_df["RMSE_Improvement_%"].max()
     fig_imp = go.Figure(go.Bar(
-        x=nb_df["Model"],
-        y=nb_df["RMSE_Improvement_%"],
-        marker_color=[color_map.get(m, "#888") for m in nb_df["Model"]],
-        text=[f"{v:.1f}%" for v in nb_df["RMSE_Improvement_%"]],
+        x=nb_df["Model"].to_list(),
+        y=nb_df["RMSE_Improvement_%"].to_list(),
+        marker_color=[color_map.get(m, "#888") for m in nb_df["Model"].to_list()],
+        text=[f"{v:.1f}%" for v in nb_df["RMSE_Improvement_%"].to_list()],
         textposition="outside",
     ))
     fig_imp.update_layout(
@@ -522,11 +531,11 @@ with tab_compare:
     st.markdown("**Full Results Table**")
     st.dataframe(nb_df, use_container_width=True)
 
-    _best      = nb_df.loc[nb_df["RMSE"].idxmin()]
-    _best_name = _best["Model"]
-    _best_rmse = _best["RMSE"]
-    _best_mae  = _best["MAE"]
-    _best_imp  = _best["RMSE_Improvement_%"]
+    _best_row  = nb_df.filter(pl.col("RMSE") == nb_df["RMSE"].min()).to_dicts()[0]
+    _best_name = _best_row["Model"]
+    _best_rmse = _best_row["RMSE"]
+    _best_mae  = _best_row["MAE"]
+    _best_imp  = _best_row["RMSE_Improvement_%"]
     st.success(
         f"✅ Best model: **{_best_name}** — RMSE **{_best_rmse:.2f}**, "
         f"MAE **{_best_mae:.2f}**, "
@@ -539,8 +548,11 @@ with tab_compare:
     st.caption("All predictions loaded from predictions.csv (original notebook run).")
 
     if st.button("▶ Show All Forecasts", type="primary"):
-        mask_train = df["date"] < TEST_START
-        train_vals = df.loc[mask_train, "new_cases"].values.astype(float)
+        TEST_START = _date(2021, 1, 1)
+        TEST_END   = _date(2021, 2, 12)
+        train_df   = df.filter(pl.col("date") < TEST_START)
+        train_vals = train_df["new_cases"].cast(pl.Float64).to_list()
+        pred_dates = pred["date"].to_list()
 
         lstm_rmse    = _computed["LSTM"]["RMSE"]
         h2o_rmse     = _computed["H2O AutoML"]["RMSE"]
@@ -549,30 +561,30 @@ with tab_compare:
 
         fig_live = go.Figure()
         fig_live.add_trace(go.Scatter(
-            x=df.loc[mask_train, "date"], y=train_vals,
+            x=train_df["date"].to_list(), y=train_vals,
             name="Training data", line=dict(color="#aaa", width=1),
         ))
         fig_live.add_trace(go.Scatter(
-            x=pred["date"], y=pred["actual"],
+            x=pred_dates, y=pred["actual"].to_list(),
             name="Actual (test)", line=dict(color="#fff", width=2.5),
         ))
         fig_live.add_trace(go.Scatter(
-            x=pred["date"], y=pred["arima_pred"],
+            x=pred_dates, y=pred["arima_pred"].to_list(),
             name=f"ARIMA (RMSE {arima_rmse:.0f})",
             line=dict(color="#EF553B", dash="dash", width=2),
         ))
         fig_live.add_trace(go.Scatter(
-            x=pred["date"], y=pred["prophet_pred"],
+            x=pred_dates, y=pred["prophet_pred"].to_list(),
             name=f"Prophet (RMSE {prophet_rmse:.0f})",
             line=dict(color="#FFA15A", dash="dot", width=2),
         ))
         fig_live.add_trace(go.Scatter(
-            x=pred["date"], y=pred["lstm_pred"],
+            x=pred_dates, y=pred["lstm_pred"].to_list(),
             name=f"LSTM (RMSE {lstm_rmse:.0f})",
             line=dict(color="#00CC96", dash="dashdot", width=2),
         ))
         fig_live.add_trace(go.Scatter(
-            x=pred["date"], y=pred["h2o_pred"],
+            x=pred_dates, y=pred["h2o_pred"].to_list(),
             name=f"H2O AutoML (RMSE {h2o_rmse:.0f})",
             line=dict(color="#636EFA", dash="longdash", width=2),
         ))
@@ -600,5 +612,5 @@ with tab_compare:
 st.divider()
 st.caption(
     "Data: covid19_bangladesh_cleaned.csv · Predictions: predictions.csv · "
-    "All metrics computed from predictions.csv · Built with Streamlit"
+    "All metrics computed from predictions.csv · Built with Streamlit + Polars"
 )
